@@ -387,6 +387,8 @@ class Database:
     def __init__(self, path: str | None = None) -> None:
         self.path = path or DEFAULT_DB
         self._conn = connect(self.path)
+        # 出料写口的「核戳+落账」临界区锁：共享连接下串行化并发写径
+        self.write_lock = threading.RLock()
         ensure_bootstrap(self._conn)
 
     @property

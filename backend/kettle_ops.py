@@ -12,6 +12,7 @@ from backend.auth_session import require_user
 from backend.cut_stubs.dual_feed_race import DualFeedRaceError, assert_single_channel_feed
 from backend.cut_stubs.dual_grind_kettle_claim import KettleClaimError, assert_kettle_not_double_claimed
 from backend.cut_stubs.feed_solvent_same_pen import SamePenAlignError, assert_wet_and_solvent_same_pen
+from backend.cut_stubs.fineness_block_release import FinenessGateError, assert_fineness_before_outlet_release
 from backend.cut_stubs.kettle_align_feed import KettleAlignError, assert_kettle_aligned_for_feed
 from backend.cut_stubs.solvent_valve_grind_timer import SolventValveTimerError, assert_valve_before_grind_timer
 from backend.sqlite_boot import Database, fetch_all, fetch_one, get_database
@@ -39,13 +40,38 @@ def kettle_dict(row: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def with_scrape_scale(conn, kettle: dict[str, Any]) -> dict[str, Any]:
+    """釜面板挂占用批次的刮板刻度：如实显示过线/未过线，不涂成可出。"""
+    if not kettle:
+        return kettle
+    occ = kettle.get("occupied_lot_id")
+    if occ is None:
+        kettle["scrape"] = None
+        return kettle
+    lot = fetch_one(
+        conn,
+        "SELECT lot_code, fineness_hegman, fineness_pass FROM ink_lots WHERE id=?",
+        (occ,),
+    )
+    kettle["scrape"] = (
+        {
+            "lot_code": lot["lot_code"],
+            "hegman": lot["fineness_hegman"],
+            "passed": bool(lot["fineness_pass"]),
+        }
+        if lot
+        else None
+    )
+    return kettle
+
+
 @router.get("/api/kettles")
 def list_kettles(
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
     rows = fetch_all(db.conn, "SELECT * FROM kettle_units ORDER BY kettle_no")
-    return {"kettles": [kettle_dict(r) for r in rows]}
+    return {"kettles": [with_scrape_scale(db.conn, kettle_dict(r)) for r in rows]}
 
 
 @router.get("/api/kettles/{kettle_no}")
@@ -62,7 +88,7 @@ def get_kettle(
         "SELECT * FROM feed_registrations WHERE kettle_no=? ORDER BY id DESC LIMIT 10",
         (kettle_no,),
     )
-    return {"kettle": kettle_dict(row), "recent_feeds": feeds}
+    return {"kettle": with_scrape_scale(db.conn, kettle_dict(row)), "recent_feeds": feeds}
 
 
 class FeedBody(BaseModel):
@@ -196,7 +222,24 @@ def release_channel(
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
     ch = channel.upper()
+    if ch not in ("A", "B"):
+        raise HTTPException(status_code=400, detail="未知通道")
     field = "channel_a_open" if ch == "A" else "channel_b_open"
-    db.conn.execute(f"UPDATE kettle_units SET {field}=1 WHERE kettle_no=?", (kettle_no,))
-    db.conn.commit()
-    return {"kettle": kettle_dict(fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,)))}
+    # 刮板闸与出料口放行收进同一数据库事务：占用批次细度未过线，
+    # 出料口保持关闭；核验与开口原子成交，不得只核不放或只放不核。
+    with db.write_lock:
+        with db.transaction() as conn:
+            kettle = fetch_one(conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,))
+            if not kettle:
+                raise HTTPException(status_code=404, detail="釜不存在")
+            occ = kettle.get("occupied_lot_id")
+            if occ is not None:
+                lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (occ,))
+                if lot:
+                    try:
+                        assert_fineness_before_outlet_release(lot, kettle_no)
+                    except FinenessGateError as exc:
+                        raise HTTPException(status_code=422, detail=str(exc)) from exc
+            conn.execute(f"UPDATE kettle_units SET {field}=1 WHERE kettle_no=?", (kettle_no,))
+    row = fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,))
+    return {"kettle": with_scrape_scale(db.conn, kettle_dict(row))}

@@ -10,15 +10,27 @@ class FinenessGateError(RuntimeError):
 
 
 def assert_fineness_before_release(lot: dict[str, Any], target_column: str) -> None:
-    """离开研磨列进入后续栏前须细度合格。"""
+    """放研磨出料（看板前进任意栏）前须细度合格。
+
+    主链路管的是「出料」本身，不只是「研磨中」一栏：
+    批次只要细度未过线，无论当前停在哪一栏，出料写口都不得放行。
+    """
     if target_column in ("研磨中",):
-        return
-    if lot.get("board_column") != "研磨中":
         return
     if not lot.get("fineness_pass"):
         heg = lot.get("fineness_hegman")
         raise FinenessGateError(
             f"批次 {lot.get('lot_code')} 细度未达标（当前 Hegman {heg}），禁止放研磨出料"
+        )
+
+
+def assert_fineness_before_outlet_release(lot: dict[str, Any], kettle_no: int) -> None:
+    """分散釜出料口放行前，占用批次的刮板须过线；不到线则出料口保持关闭。"""
+    if not lot.get("fineness_pass"):
+        heg = lot.get("fineness_hegman")
+        raise FinenessGateError(
+            f"釜 {kettle_no} 占用批次 {lot.get('lot_code')} 细度未达标"
+            f"（当前 Hegman {heg}），出料口保持关闭"
         )
 
 

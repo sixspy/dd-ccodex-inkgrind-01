@@ -191,46 +191,52 @@ def advance_lot(
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
-    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
-    if not lot:
-        raise HTTPException(status_code=404, detail="批次不存在")
-    current = lot["board_column"]
-    target = (body.target_column if body and body.target_column else None) or next_column(current)
-    if not target:
-        raise HTTPException(status_code=400, detail="已在最后一栏")
-    if target not in BOARD_COLUMNS:
-        raise HTTPException(status_code=400, detail="未知看板列")
-    # 只能前进一栏
-    if COLUMN_ORDER[target] != COLUMN_ORDER[current] + 1:
-        raise HTTPException(status_code=400, detail="只能移入下一栏")
-    try:
-        assert_fineness_before_release(lot, target)
-        if target in ("可调度",) and current == "已锁定配方":
-            assert_dual_stamp_on_release(lot)
-        if target == "已锁定配方" and not lot["formula_locked"]:
-            sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (lot_id,))
-            if not sw or not sw.get("approved"):
-                raise SwatchLockGateError("色样未比对，禁止进入已锁定配方栏")
-    except (FinenessGateError, DualStampError, SwatchLockGateError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    now = _now()
-    db.conn.execute(
-        "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
-        (target, now, lot_id),
-    )
-    if target == "可调度":
-        db.conn.execute(
-            "UPDATE dispatch_slots SET schedulable=1 WHERE lot_id=?",
-            (lot_id,),
-        )
-    db.conn.execute(
-        """
-        INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
-        VALUES(?,?,?,?,?,?)
-        """,
-        (lot_id, current, target, user["username"], "看板移栏", now),
-    )
-    db.conn.commit()
+    # 甲写法：出料放行与刮板细度戳核验收进同一数据库事务。
+    # 锁内重读批次 → 闸口核验 → 条件落账 → 审计同行，要么全落要么全不落；
+    # 细度不够则正式出料行零增，并发双点出料口只许一路成交。
+    with db.write_lock:
+        with db.transaction() as conn:
+            lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
+            if not lot:
+                raise HTTPException(status_code=404, detail="批次不存在")
+            current = lot["board_column"]
+            target = (body.target_column if body and body.target_column else None) or next_column(current)
+            if not target:
+                raise HTTPException(status_code=400, detail="已在最后一栏")
+            if target not in BOARD_COLUMNS:
+                raise HTTPException(status_code=400, detail="未知看板列")
+            # 只能前进一栏
+            if COLUMN_ORDER[target] != COLUMN_ORDER[current] + 1:
+                raise HTTPException(status_code=400, detail="只能移入下一栏")
+            try:
+                assert_fineness_before_release(lot, target)
+                if target in ("可调度",) and current == "已锁定配方":
+                    assert_dual_stamp_on_release(lot)
+                if target == "已锁定配方" and not lot["formula_locked"]:
+                    sw = fetch_one(conn, "SELECT * FROM swatch_board WHERE lot_id=?", (lot_id,))
+                    if not sw or not sw.get("approved"):
+                        raise SwatchLockGateError("色样未比对，禁止进入已锁定配方栏")
+            except (FinenessGateError, DualStampError, SwatchLockGateError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            now = _now()
+            cur = conn.execute(
+                "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=? AND board_column=?",
+                (target, now, lot_id, current),
+            )
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=409, detail="出料口争用：批次已被另一路流转，本次出料作废")
+            if target == "可调度":
+                conn.execute(
+                    "UPDATE dispatch_slots SET schedulable=1 WHERE lot_id=?",
+                    (lot_id,),
+                )
+            conn.execute(
+                """
+                INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
+                VALUES(?,?,?,?,?,?)
+                """,
+                (lot_id, current, target, user["username"], "看板移栏", now),
+            )
     return lot_card(db.conn, lot_id)
 
 

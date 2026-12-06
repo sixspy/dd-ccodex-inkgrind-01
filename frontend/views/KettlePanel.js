@@ -13,8 +13,11 @@
               <span class="tag" :class="k.aligned ? 'ok' : 'warn'">对中 {{ k.aligned ? '是' : '否' }}</span>
               <span class="tag" :class="k.solvent_valve_ok ? 'ok' : 'warn'">溶剂阀</span>
               <span class="tag" :class="k.wash_complete ? 'ok' : 'warn'">清洗</span>
+              <span v-if="k.scrape" class="tag" :class="k.scrape.passed ? 'ok' : 'warn'">
+                刮板 {{ k.scrape.hegman ?? '—' }} · {{ k.scrape.passed ? '过线' : '未过线' }}
+              </span>
             </div>
-            <p class="lot-meta">占用批次 {{ k.occupied_lot_id || '空闲' }}</p>
+            <p class="lot-meta">占用批次 {{ k.occupied_lot_id || '空闲' }}<template v-if="k.scrape"> · {{ k.scrape.lot_code }}</template></p>
             <div class="field">
               <label>批次 ID</label>
               <input v-model.number="feed.lot_id" type="number" />

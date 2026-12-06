@@ -40,6 +40,11 @@ def compare_swatch(
     lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
     if not lot:
         raise HTTPException(status_code=404, detail="批次不存在")
+    if lot["board_column"] == "研磨中" and not lot["fineness_pass"]:
+        raise HTTPException(
+            status_code=422,
+            detail=f"批次 {lot['lot_code']} 细度未达标（仍在研磨中），禁止生成色样比对卡",
+        )
     delta = swatch_delta_e(
         (body.measured_l, body.measured_a, body.measured_b),
         (body.target_l, body.target_a, body.target_b),
@@ -93,12 +98,8 @@ def compare_swatch(
         """,
         (1 if approved else 0, body.measured_l, body.measured_a, body.measured_b, now, body.lot_id),
     )
-    # 比对通过可自动推进到待色样比对列若仍在研磨中
-    if approved and lot["board_column"] == "研磨中":
-        db.conn.execute(
-            "UPDATE ink_lots SET board_column=? WHERE id=?",
-            ("待色样比对", body.lot_id),
-        )
+    # 正确性口径只承认一条写径：色样实验室不再代移看板栏，
+    # 放研磨出料只能走研磨看板的出料写口（细度闸同事务核验）。
     db.conn.commit()
     sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (body.lot_id,))
     return {"swatch": sw, "approved": approved, "delta_e": delta}
